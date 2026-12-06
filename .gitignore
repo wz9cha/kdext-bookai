@@ -1,0 +1,7 @@
+venv/
+__pycache__/
+data/
+*.pkl
+*.pdf
+.env
+eski/

@@ -1,0 +1,7 @@
+pymupdf
+rank-bm25
+ollama
+fastembed
+numpy
+# Optional (only for the cloud model option, MODEL_TURU = "claude"):
+# anthropic
