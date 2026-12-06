@@ -43,15 +43,15 @@ python bookai.py sor        # soru sor
 
 sor modunda soruyu şıklarıyla birlikte yapıştır ve boş satır bırak:
 
-Saat kulesini kim inşa etti?
-A) Hasan Usta
-B) Kerim Efendi
-C) İhsan Bey
-D) Selim Bey
+Örnek Soru?
+A) Şık 1
+B) Şık 2
+C) Şık 3
+D) Şık 4
 
 Örnek çıktı:
 
-CEVAP: B) Kerim Efendi
+CEVAP: B) xxx
 Güven: yüksek
 Dayanak: [sayfa 1] ...kitaptan ilgili cümle...
 Ayarlar
@@ -71,4 +71,4 @@ Lisans
 
 MIT. Ayrıntı için LICENSE dosyasına bakın.
 
-KDEXT Networks
+KDEXT Networks 
