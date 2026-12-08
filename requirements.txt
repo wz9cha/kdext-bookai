@@ -3,5 +3,6 @@ rank-bm25
 ollama
 fastembed
 numpy
-# Optional (only for the cloud model option, MODEL_TURU = "claude"):
+streamlit
+# Optional (only for the cloud model option, BOOKAI_MODEL=claude):
 # anthropic

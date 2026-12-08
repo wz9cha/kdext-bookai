@@ -26,7 +26,7 @@ from collections import Counter, defaultdict
 PDF_YOLU = "data/kitap.pdf"
 INDEKS_YOLU = "data/indeks.pkl"
 
-MODEL_TURU = "ollama"                 # "ollama" (yerel) veya "claude" (bulut API)
+MODEL_TURU = os.environ.get("BOOKAI_MODEL", "ollama")   # "ollama" (yerel) veya "claude" (bulut API)
 OLLAMA_MODEL = "qwen2.5:3b"
 CLAUDE_MODEL = "claude-haiku-5-5"     # daha güçlüsü için: "claude-sonnet-5-5"
 
@@ -35,7 +35,7 @@ CLAUDE_MODEL = "claude-haiku-5-5"     # daha güçlüsü için: "claude-sonnet-5
 # "otomatik": ollama -> sik_sik, claude -> toplu
 STRATEJI = "otomatik"
 
-EMBEDDING_KULLAN = True
+EMBEDDING_KULLAN = os.environ.get("BOOKAI_EMBEDDING", "1") != "0"   # 0 yazarsan anlam araması kapanır
 EMBEDDING_MODELI = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
 PARCA_KELIME = 60        # bir parçanın yaklaşık kelime sayısı
@@ -53,7 +53,6 @@ CUMLE_BOLEN = re.compile(r"(?<=[.!?…])\s+(?=[\"'“‘(\[]?[A-ZÇĞİÖŞÜ0-9
 SIK_RE = re.compile(r"^\(?([A-Ea-e])[\)\.\-:]\s*(.+)")
 
 _SAPKA = str.maketrans("âîû", "aiu")
-_indeks = None
 _emb_modeli = None
 _emb_denendi = False
 _claude = None
@@ -87,9 +86,13 @@ def cumlelere_bol(metin):
 
 
 # ------------------------------ PDF ve indeks ------------------------------
-def sayfa_metinleri(yol):
+def sayfa_metinleri(kaynak):
+    """PDF'ten sayfa metinlerini çıkarır. kaynak: dosya yolu veya PDF baytları (web yüklemesi)."""
     import pymupdf
-    doc = pymupdf.open(yol)
+    if isinstance(kaynak, (bytes, bytearray)):
+        doc = pymupdf.open(stream=bytes(kaynak), filetype="pdf")
+    else:
+        doc = pymupdf.open(kaynak)
     ham = [s.get_text() for s in doc]
 
     # Her sayfada tekrar eden üst/alt bilgileri ("Sayfa 3 / 15", sayfa no) at
@@ -157,53 +160,62 @@ def vektorle(model, metinler):
     return v
 
 
-def indeksle():
+def indeks_olustur(sayfalar):
+    """Sayfa metinlerinden arama indeksi üretir. Döner: (indeks, uyarılar). Hiçbir yere kaydetmez."""
     from rank_bm25 import BM25Okapi
+    uyarilar = []
+    bos = [i + 1 for i, s in enumerate(sayfalar) if len(s) < 50]
+    if bos:
+        uyarilar.append(f"{len(bos)} sayfada metin yok veya çok az (taranmış sayfa olabilir), "
+                        f"bu sayfalar atlandı: {bos[:15]}{' ...' if len(bos) > 15 else ''}")
+    parcalar = parcala(sayfalar)
+    if not parcalar:
+        return None, uyarilar + ["Hiç metin çıkarılamadı. PDF taranmış görüntü olabilir."]
+    bm25 = BM25Okapi([tokenize(p["metin"]) for p in parcalar])
+    vek = None
+    model = embedding_modeli()
+    if model is not None:
+        try:
+            vek = vektorle(model, [p["metin"] for p in parcalar])
+        except Exception as e:
+            vek = None
+            uyarilar.append(f"Anlam araması çalışmadı ({type(e).__name__}), sadece kelime araması kullanılacak.")
+    return {"parcalar": parcalar, "bm25": bm25, "vek": vek}, uyarilar
+
+
+def indeksle():
     if not os.path.exists(PDF_YOLU):
         print(f"PDF bulunamadı: {PDF_YOLU}")
         return
     t0 = time.time()
     sayfalar = sayfa_metinleri(PDF_YOLU)
-    bos = [i + 1 for i, s in enumerate(sayfalar) if len(s) < 50]
-    if bos:
-        print(f"[uyarı] {len(bos)} sayfada metin yok veya çok az (taranmış sayfa olabilir): "
-              f"{bos[:15]}{' ...' if len(bos) > 15 else ''}")
-        print("        Bu sayfalar için OCR gerekir; şimdilik atlanıyor.")
-    parcalar = parcala(sayfalar)
-    if not parcalar:
-        print("Hiç metin çıkarılamadı. PDF taranmış görüntü olabilir.")
+    print("Kitap indeksleniyor (ilk seferde anlam modeli indirilir, birkaç dakika sürebilir)...")
+    idx, uyarilar = indeks_olustur(sayfalar)
+    for u in uyarilar:
+        print(f"[uyarı] {u}")
+    if idx is None:
         return
-    bm25 = BM25Okapi([tokenize(p["metin"]) for p in parcalar])
-
-    vek = None
-    model = embedding_modeli()
-    if model is not None:
-        print("Anlam vektörleri hesaplanıyor (ilk seferde model indirilir, birkaç dakika sürebilir)...")
-        vek = vektorle(model, [p["metin"] for p in parcalar])
-
     os.makedirs(os.path.dirname(INDEKS_YOLU) or ".", exist_ok=True)
     with open(INDEKS_YOLU, "wb") as f:
-        pickle.dump({"parcalar": parcalar, "bm25": bm25, "vek": vek}, f)
-    print(f"Hazır: {len(sayfalar)} sayfa, {len(parcalar)} parça, "
-          f"anlam araması: {'AÇIK' if vek is not None else 'KAPALI'}, {time.time() - t0:.0f} sn")
+        pickle.dump(idx, f)
+    print(f"Hazır: {len(sayfalar)} sayfa, {len(idx['parcalar'])} parça, "
+          f"anlam araması: {'AÇIK' if idx['vek'] is not None else 'KAPALI'}, {time.time() - t0:.0f} sn")
 
 
 def indeks_yukle():
-    global _indeks
-    if _indeks is None:
-        if not os.path.exists(INDEKS_YOLU):
-            raise SystemExit("İndeks yok. Önce çalıştır:  python bookai.py indeksle")
-        with open(INDEKS_YOLU, "rb") as f:
-            _indeks = pickle.load(f)
-        if _indeks.get("vek") is not None and embedding_modeli() is None:
-            _indeks["vek"] = None
-    return _indeks
+    """Diske kaydedilmiş indeksi okur (komut satırı kullanımı için)."""
+    if not os.path.exists(INDEKS_YOLU):
+        raise SystemExit("İndeks yok. Önce çalıştır:  python bookai.py indeksle")
+    with open(INDEKS_YOLU, "rb") as f:
+        idx = pickle.load(f)
+    if idx.get("vek") is not None and embedding_modeli() is None:
+        idx["vek"] = None
+    return idx
 
 
 # ------------------------------ arama ------------------------------
-def ara(sorgular, k=GETIRILEN_PARCA):
+def ara(idx, sorgular, k=GETIRILEN_PARCA):
     """Sorguları BM25 ve (varsa) embedding ile arar, sıralamaları birleştirir (RRF)."""
-    idx = indeks_yukle()
     puan = defaultdict(float)
     sorgular = [s for s in sorgular if s and s.strip()]
     for s in sorgular:
@@ -213,17 +225,20 @@ def ara(sorgular, k=GETIRILEN_PARCA):
             if bm[i] > 0:
                 puan[i] += 1.0 / (60 + r)
     if idx.get("vek") is not None and sorgular:
-        qv = vektorle(embedding_modeli(), sorgular)
-        sims = idx["vek"] @ qv.T
-        for j in range(sims.shape[1]):
-            sirali = sims[:, j].argsort()[::-1][:20]
-            for r, i in enumerate(sirali):
-                puan[int(i)] += 1.0 / (60 + r)
+        try:
+            qv = vektorle(embedding_modeli(), sorgular)
+            sims = idx["vek"] @ qv.T
+            for j in range(sims.shape[1]):
+                sirali = sims[:, j].argsort()[::-1][:20]
+                for r, i in enumerate(sirali):
+                    puan[int(i)] += 1.0 / (60 + r)
+        except Exception:
+            pass                      # anlam araması bozulursa kelime aramasıyla devam
     en_iyi = sorted(puan, key=lambda i: puan[i], reverse=True)[:k]
     return [idx["parcalar"][i] for i in en_iyi]
 
 
-def kanit_cumleleri(konu, sik, parcalar, adet=KANIT_CUMLE):
+def kanit_cumleleri(idx, konu, sik, parcalar, adet=KANIT_CUMLE):
     """Parçalardaki cümleleri şık + konuyla örtüşmeye göre puanlar."""
     konu_tok, sik_tok = set(tokenize(konu)), set(tokenize(sik))
     gorulen, adaylar = set(), []
@@ -238,7 +253,7 @@ def kanit_cumleleri(konu, sik, parcalar, adet=KANIT_CUMLE):
             adaylar.append([pay / payda, p["sayfa"], c])
     if not adaylar:
         return []
-    model = embedding_modeli() if indeks_yukle().get("vek") is not None else None
+    model = embedding_modeli() if idx.get("vek") is not None else None
     if model is not None:
         try:
             qv = vektorle(model, [konu + " " + sik])[0]
@@ -321,18 +336,20 @@ def konu_hazirla(govde):
 
 
 # ------------------------------ çözüm stratejileri ------------------------------
-def coz_sik_sik(govde, siklar, olumsuz, rapor):
+def coz_sik_sik(idx, govde, siklar, olumsuz, rapor):
     son_t, govde_t = konu_hazirla(govde)
-    sonuc = {}
+    sonuc, detay = {}, []
     for harf, sik in siklar.items():
         sorgular = [son_t + " " + sik + " " + sik]
         if govde_t != son_t:
             sorgular.append(govde_t + " " + sik)
-        parcalar = ara(sorgular)
-        kanit = kanit_cumleleri(govde_t if len(govde_t.split()) <= 25 else son_t, sik, parcalar)
+        parcalar = ara(idx, sorgular)
+        kanit = kanit_cumleleri(idx, govde_t if len(govde_t.split()) <= 25 else son_t, sik, parcalar)
         skor = kanit[0][0] if kanit else 0.0
         karar = sik_karari(son_t, sik, kanit) if kanit else None
         sonuc[harf] = (karar, skor, kanit)
+        detay.append({"harf": harf, "sik": sik, "karar": {True: "EVET", False: "HAYIR", None: "?"}[karar],
+                      "kanit": [(sayfa, c) for _, sayfa, c in kanit[:2]]})
         if rapor and DETAYLI:
             etiket = {True: "EVET", False: "HAYIR", None: "?"}[karar]
             print(f"\n{harf}) {sik}  ->  {etiket}   (kanıt puanı: {skor:.2f})")
@@ -353,7 +370,7 @@ def coz_sik_sik(govde, siklar, olumsuz, rapor):
     if harf and sonuc[harf][2]:
         _, sayfa, c = sonuc[harf][2][0]
         dayanak = f"[sayfa {sayfa}] {c[:160]}"
-    return {"harf": harf, "guven": guven, "dayanak": dayanak}
+    return {"harf": harf, "guven": guven, "dayanak": dayanak, "detay": detay}
 
 
 def json_ayikla(ham):
@@ -366,10 +383,10 @@ def json_ayikla(ham):
         return None
 
 
-def coz_toplu(govde, siklar, olumsuz, rapor):
+def coz_toplu(idx, govde, siklar, olumsuz, rapor):
     son_t, govde_t = konu_hazirla(govde)
     sorgular = [son_t, govde_t] + [son_t + " " + s + " " + s for s in siklar.values()]
-    parcalar = sorted(ara(sorgular, k=8), key=lambda p: p["sayfa"])
+    parcalar = sorted(ara(idx, sorgular, k=8), key=lambda p: p["sayfa"])
     kitap = "\n".join(f"[Sayfa {p['sayfa']}] {p['metin']}" for p in parcalar)
     sik_metni = "\n".join(f"{h}) {t}" for h, t in siklar.items())
     harfler = ", ".join(f'"{h}": "DOĞRU|YANLIŞ|YOK"' for h in siklar)
@@ -410,10 +427,11 @@ def coz_toplu(govde, siklar, olumsuz, rapor):
     guven = str(veri.get("guven", "orta")).lower()
     if len(adaylar) != 1:
         guven = "düşük"
-    return {"harf": harf, "guven": guven, "dayanak": str(veri.get("dayanak", ""))}
+    detay = [{"harf": h, "sik": siklar[h], "karar": v, "kanit": []} for h, v in durum.items()]
+    return {"harf": harf, "guven": guven, "dayanak": str(veri.get("dayanak", "")), "detay": detay}
 
 
-def coz(govde, siklar, rapor=True):
+def coz(idx, govde, siklar, rapor=True):
     olumsuz = olumsuz_mu(govde)
     if rapor:
         print(f"\nSoru türü: {'OLUMSUZ (doğru olmayan şık aranıyor)' if olumsuz else 'olumlu (doğru şık aranıyor)'}"
@@ -422,19 +440,20 @@ def coz(govde, siklar, rapor=True):
     sonuc = None
     if strateji() == "toplu":
         try:
-            sonuc = coz_toplu(govde, siklar, olumsuz, rapor)
+            sonuc = coz_toplu(idx, govde, siklar, olumsuz, rapor)
         except Exception as e:
             if rapor:
                 print(f"[uyarı] toplu yöntem çalışmadı ({type(e).__name__}: {e}); şık şık yönteme geçiliyor")
         if sonuc is None and rapor:
             print("[uyarı] model geçerli bir cevap üretmedi; şık şık yönteme geçiliyor")
     if sonuc is None:
-        sonuc = coz_sik_sik(govde, siklar, olumsuz, rapor)
+        sonuc = coz_sik_sik(idx, govde, siklar, olumsuz, rapor)
     return sonuc
 
 
 # ------------------------------ komutlar ------------------------------
 def sor_modu():
+    idx = indeks_yukle()
     print(f"BookAi hazır. Model: {CLAUDE_MODEL if MODEL_TURU == 'claude' else OLLAMA_MODEL}")
     while True:
         print("\nSoruyu ve şıkları yapıştır. Bitince boş satır bırak (çıkmak için sadece boş satır):")
@@ -452,7 +471,7 @@ def sor_modu():
             continue
         t0 = time.time()
         try:
-            sonuc = coz(govde, siklar)
+            sonuc = coz(idx, govde, siklar)
         except Exception as e:
             print(f"Hata: {type(e).__name__}: {e}")
             print("Kurulumu kontrol etmek için:  python bookai.py durum")
@@ -469,6 +488,7 @@ def sor_modu():
 
 
 def test_modu():
+    idx = indeks_yukle()
     sys.path.insert(0, os.getcwd())
     try:
         from testseti import SORULAR
@@ -478,7 +498,7 @@ def test_modu():
     t0 = time.time()
     for n, q in enumerate(SORULAR, start=1):
         try:
-            sonuc = coz(q["soru"], q["siklar"], rapor=False)
+            sonuc = coz(idx, q["soru"], q["siklar"], rapor=False)
         except Exception as e:
             print(f"Soru {n}: hata {type(e).__name__}: {e}")
             continue

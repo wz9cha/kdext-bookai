@@ -1,74 +1,59 @@
-KDEXT BookAi
+# KDEXT BookAi
 
-Bir kitap PDF'ini okuyup çoktan seçmeli soruları kitaba dayanarak cevaplayan, çalışma ve alıştırma amaçlı küçük bir Python aracı.
+Yüklediğin kitap PDF'ine dayanarak çoktan seçmeli soruları cevaplayan, çalışma ve alıştırma amaçlı yerel bir araç. Cevabın yanında kitaptaki dayanak cümleyi ve sayfa numarasını da gösterir.
 
-Cevabı verirken kitaptaki dayanak cümleyi ve sayfa numarasını da gösterir. Kitapta bilgi bulamazsa uydurmak yerine düşük güven bildirir.
+> **v0.2, deneme sürümü.** Küçük bir deneme metninde sınırlı olarak test edildi. Büyük kitaplarda doğruluk henüz ölçülmedi.
 
-Durum: v0.1 (deneme sürümü). Küçük bir deneme metninde sınırlı testlerle denendi. Büyük kitaplarda doğruluk henüz ölçülmedi.
+## Özellikler
 
-Nasıl çalışır?
-PDF, sayfa numaralı küçük parçalara bölünür ve aranabilir hale getirilir (kelime araması + isteğe bağlı anlam araması).
-Bir soru gelince kitaptan ilgili cümleler bulunur.
-Yerel bir yapay zeka modeli (Ollama) her şıkkı bu cümlelere göre değerlendirir.
-"Söylenemez", "değildir" gibi olumsuz sorular modele bırakılmaz, kodda çözülür.
+- Tarayıcıda açılan sade web arayüzü
+- İstediğin PDF'i yükle, otomatik indekslenir, her kitap için ayrı çalışır
+- Her şıkkı kitaba göre değerlendirir, olumsuz kökleri ("söylenemez", "değildir") doğru ele alır
+- Tamamen yerel çalışır (Ollama), verilerin bilgisayarından çıkmaz
 
-Her şey bilgisayarında çalışır; internet sadece ilk kurulumda gerekir.
+## Kurulum
 
-Gereksinimler
-Windows, macOS veya Linux (Windows'ta denendi)
-Python 3.11
-Ollama ve bir model (qwen2.5:3b, yaklaşık 2 GB)
-Metni seçilebilen (taranmış olmayan) bir PDF
-Kurulum
-powershell
-git clone https://github.com/KULLANICI_ADIN/kdext-bookai.git
+[Python 3.11](https://www.python.org/downloads/) ve [Ollama](https://ollama.com/download) gerekir.
+
+```powershell
+git clone https://github.com/wz9cha/kdext-bookai.git
 cd kdext-bookai
-
 python -m venv venv
 venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-
 ollama pull qwen2.5:3b
+```
 
-PowerShell betik çalıştırmayı engellerse bir kez şunu çalıştır: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+## Kullanım
 
-Kullanım
-Kitabın PDF'ini data klasörüne kitap.pdf adıyla koy (klasör yoksa oluştur).
-Ollama uygulamasının açık olduğundan emin ol.
-Komutlar:
-powershell
-python bookai.py durum      # kurulum kontrolü
-python bookai.py indeksle   # kitabı hazırla (kitap değişince tekrar çalıştır)
-python bookai.py sor        # soru sor
+Ollama açıkken:
 
-sor modunda soruyu şıklarıyla birlikte yapıştır ve boş satır bırak:
+```powershell
+streamlit run app.py
+```
 
-Saat kulesini kim inşa etti?
-A) Hasan Usta
-B) Kerim Efendi
-C) İhsan Bey
-D) Selim Bey
+Tarayıcıda açılan sayfada PDF'ini yükle, soruyu şıklarıyla yapıştır ve **Cevapla**'ya bas.
 
-Örnek çıktı:
+## Ayarlar
 
-CEVAP: B) Kerim Efendi
-Güven: yüksek
-Dayanak: [sayfa 1] ...kitaptan ilgili cümle...
-Ayarlar
+`bookai.py` dosyasının başındaki `OLLAMA_MODEL` ile modeli değiştirebilirsin (önce `ollama pull` ile indir). Bilgisayarının belleğine uygun, "instruct" türü bir model seç.
 
-bookai.py dosyasının başındaki AYARLAR bölümünden değiştirilir: model adı, ayrıntılı çıktı, anlam aramasını açma/kapama gibi.
+Komut satırı sürümü de var: PDF'i `data/kitap.pdf` olarak koyup `python bookai.py indeksle` ve `python bookai.py sor` komutlarını kullan.
 
-Bilinen sınırlar
-Küçük yerel model her zaman doğru bilmeyebilir. Önemli sonuçları dayanak cümlesine bakarak kontrol et.
-Taranmış (resim) PDF'ler desteklenmiyor; OCR yok.
-Soru başına yaklaşık 15-30 saniye sürebilir.
-Deneysel: anlam araması (fastembed) ve bulut modeli seçeneği (MODEL_TURU = "claude") henüz yeterince test edilmedi.
-Sorumlu kullanım
+## Sınırlar
 
-Bu araç kitaptan çalışmak ve alıştırma yapmak içindir. Sınav ve değerlendirme kurallarına uygun kullan. Kitap PDF'leri bu depoya dahil değildir; telif hakkı sana aittir ve sorumluluğundadır.
+- Metni seçilebilen PDF gerekir, taranmış (resim) PDF'ler desteklenmiyor.
+- Web arayüzünde en fazla 50 MB ve 700 sayfa.
+- Küçük modeller her zaman doğru bilmeyebilir, önemli sonuçları dayanak cümlesine bakarak kontrol et.
 
-Lisans
+## Sorumlu kullanım
 
-MIT. Ayrıntı için LICENSE dosyasına bakın.
+Kitaptan çalışmak ve alıştırma yapmak içindir. Sınav ve değerlendirme kurallarına uygun kullan. Kitap PDF'leri bu depoya dahil değildir.
 
-KDEXT Networks
+## Lisans
+
+MIT, ayrıntı için `LICENSE` dosyasına bak.
+
+---
+
+**KDEXT Networks**
