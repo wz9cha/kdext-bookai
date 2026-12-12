@@ -27,7 +27,7 @@ PDF_YOLU = "data/kitap.pdf"
 INDEKS_YOLU = "data/indeks.pkl"
 
 MODEL_TURU = os.environ.get("BOOKAI_MODEL", "ollama")   # "ollama" (yerel) veya "claude" (bulut API)
-OLLAMA_MODEL = "qwen2.5:3b"
+OLLAMA_MODEL = os.environ.get("BOOKAI_OLLAMA_MODEL", "qwen2.5:3b")   # Türkçe için "gemma3:4b" de denenebilir
 CLAUDE_MODEL = "claude-haiku-5-5"     # daha güçlüsü için: "claude-sonnet-5-5"
 
 # "sik_sik": her şık ayrı sorgulanır (küçük yerel modeller için daha güvenli)
@@ -35,6 +35,7 @@ CLAUDE_MODEL = "claude-haiku-5-5"     # daha güçlüsü için: "claude-sonnet-5
 # "otomatik": ollama -> sik_sik, claude -> toplu
 STRATEJI = "otomatik"
 
+KITAP_DISI_TAHMIN = os.environ.get("BOOKAI_TAHMIN", "0") == "1"   # 1: kitapta yoksa genel bilgiyle etiketli tahmin yaz (varsayılan kapalı)
 EMBEDDING_KULLAN = os.environ.get("BOOKAI_EMBEDDING", "1") != "0"   # 0 yazarsan anlam araması kapanır
 EMBEDDING_MODELI = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
@@ -66,7 +67,8 @@ def kucuk(metin):
 def tokenize(metin):
     """Kelimeleri küçültür, ilk 5 harfe kısaltır (Türkçe ekler yüzünden)."""
     # â, î, û -> a, i, u  (hikâye = hikaye, kâr = kar gibi yazım farklarını eşitler)
-    kelimeler = re.findall(r"\w+", kucuk(metin).translate(_SAPKA))
+    metin = re.sub(r"['’`´]\w+", "", kucuk(metin).translate(_SAPKA))   # Türkiye'nin -> Türkiye (ek ayrı kelime sayılmasın)
+    kelimeler = re.findall(r"\w+", metin)
     # 2 harfli ama anlamlı kelimeler (üç, on) ve rakamlar (15, 50) atılmaz
     return [k[:5] for k in kelimeler if len(k) > 2 or k.isdigit() or k in ("üç", "on")]
 
@@ -335,6 +337,50 @@ def konu_hazirla(govde):
     return son_t or govde_t, govde_t
 
 
+BASLIK_RE = re.compile(r"^\s*(soru|question)\s*\d+\s*(\(.*\))?\s*[:.\-]?\s*$", re.I)
+
+
+def sorulari_ayir(metin):
+    """Yapıştırılan metindeki birden fazla soruyu ayırır.
+    Bir soru, şıkları başladıktan sonra gelen boş satırla biter. Döner: [(govde, siklar), ...]"""
+    bloklar, mevcut, sik_sayisi = [], [], 0
+    for satir in metin.splitlines():
+        if BASLIK_RE.match(satir):               # "Soru 3 (olumsuz)" gibi başlık satırlarını atla
+            continue
+        if not satir.strip():
+            if sik_sayisi >= 2 and mevcut:
+                bloklar.append(mevcut)
+                mevcut, sik_sayisi = [], 0
+            continue
+        if SIK_RE.match(satir.strip()):
+            sik_sayisi += 1
+        mevcut.append(satir)
+    if mevcut:
+        bloklar.append(mevcut)
+    sonuc = []
+    for blok in bloklar:
+        govde, siklar = soru_ayristir(blok)
+        if govde.strip() and len(siklar) >= 2:
+            sonuc.append((govde, siklar))
+    return sonuc
+
+
+def model_hazir_mi():
+    """Döner: (hazır_mı, kısa_etiket). Arayüzdeki durum göstergesi için."""
+    try:
+        if MODEL_TURU == "claude":
+            return bool(os.environ.get("ANTHROPIC_API_KEY")), CLAUDE_MODEL
+        import ollama
+        liste = ollama.list()
+        kayitlar = getattr(liste, "models", None) or liste["models"]
+        adlar = [getattr(m, "model", None) or m.get("model") for m in kayitlar]
+        adlar = [a for a in adlar if a]
+        tam = OLLAMA_MODEL in adlar or (":" not in OLLAMA_MODEL and any(a.split(":")[0] == OLLAMA_MODEL for a in adlar))
+        return tam, OLLAMA_MODEL
+    except Exception:
+        return False, OLLAMA_MODEL
+
+
 # ------------------------------ çözüm stratejileri ------------------------------
 def coz_sik_sik(idx, govde, siklar, olumsuz, rapor):
     son_t, govde_t = konu_hazirla(govde)
@@ -451,12 +497,97 @@ def coz(idx, govde, siklar, rapor=True):
     return sonuc
 
 
+SORU_KELIMELERI = {
+    "kim", "kimdir", "kimin", "kime", "kimi", "nedir", "neydi", "neden", "niçin", "niye", "nasıl", "nerede", "nereye",
+    "nereden", "neresi", "neresidir", "hangi", "hangisi", "kaç", "kaçtır", "midir", "mıdır", "mudur", "müdür", "ne", "neler",
+    "nelerdir", "için", "olarak", "ile", "bir", "bu", "şu", "ve", "de", "da", "ki", "mi", "mı", "mu", "mü", "anlat",
+    "açıkla", "söyle", "olan", "olur", "etti", "eder", "edilir", "midir"}
+
+
+def icerik_kelimeleri(soru):
+    """Sorudan soru kalıplarını (kim, nedir, nasıl...) çıkarıp anlamlı kelimeleri bırakır."""
+    kelimeler = re.findall(r"\w+", re.sub(r"['’`´]\w+", "", kucuk(soru).translate(_SAPKA)))
+    return [w for w in kelimeler if w not in SORU_KELIMELERI and (len(w) > 2 or w.isdigit())]
+
+
+def son_cumleye_kirp(metin):
+    """Model yarıda kesilmişse, son tam cümlede bitir."""
+    metin = metin.strip()
+    if not metin or metin[-1] in ".!?…":
+        return metin
+    konum = max(metin.rfind("."), metin.rfind("!"), metin.rfind("?"))
+    return metin[:konum + 1] if konum > 20 else metin
+
+
+GENEL_SORU_RE = re.compile(r"özet|konusu|ana fikir|ne anlat|neyi anlat|genel olarak|hakkında bilgi|ne hakkında")
+
+
+def genel_parcalar(idx, adet=6):
+    """Kitabın tamamıyla ilgili sorular için kitaba yayılmış örnek parçalar seçer."""
+    pr = idx["parcalar"]
+    if len(pr) <= adet:
+        return list(pr)
+    adim = (len(pr) - 1) / (adet - 1)
+    return [pr[round(i * adim)] for i in range(adet)]
+
+
+def acik_soru_coz(idx, soru):
+    """Şıksız soru. Soru her zaman kitapla ilgili kabul edilir: kitaptan en alakalı parçalar bulunur ve
+    cevap bu parçalara dayanarak yazılır.
+    kaynak: "kitap" (kitapta açıkça yazıyor), "cikarim" (kitaptaki bilgilerden çıkarılan tahmin),
+            "tahmin" (kitap dışı, yalnızca BOOKAI_TAHMIN=1 ise), "yok" (kitapta bulunamadı)."""
+    icerik = icerik_kelimeleri(soru)
+    konu = " ".join(icerik) or temizle(soru) or soru
+    genel = bool(GENEL_SORU_RE.search(kucuk(soru)))
+    parcalar = genel_parcalar(idx) if genel else ara(idx, [konu, soru], k=5)
+    kanit = [] if genel else kanit_cumleleri(idx, konu, "", parcalar, adet=3)
+    kanitlar = [(sayfa, c) for _, sayfa, c in kanit]
+    dayanak = f"[sayfa {kanitlar[0][0]}] {kanitlar[0][1][:200]}" if kanitlar else ""
+    sonuc = {"tur": "acik", "dayanak": dayanak, "kanitlar": kanitlar}
+
+    metin = "\n\n".join(f"[Sayfa {p['sayfa']}] {p['metin']}" for p in parcalar)
+    ortak = set(tokenize(konu)) & set(tokenize(metin))
+    if parcalar and (ortak or genel):
+        ham = model_cagir(
+            "Sen, bir kitap hakkındaki soruları cevaplayan bir asistansın. SORU bu kitapla ilgilidir. "
+            "Aşağıda kitaptan alınmış METİN parçaları var; cevabı bu parçalara dayanarak yaz.\n"
+            "Kurallar:\n"
+            "- Açık ve doğru Türkçe kullan, en fazla 3 cümle yaz, madde işareti kullanma.\n"
+            "- Cevap METİN'de açıkça yazıyorsa doğrudan yaz.\n"
+            "- Cevap açıkça yazmıyor ama METİN'deki bilgilerden çıkarılabiliyorsa, cevabı \"Tahminen:\" kelimesiyle başlat.\n"
+            "- METİN soruyla hiç ilgili değilse sadece şunu yaz: KİTAPTA YOK\n"
+            "- Kendi genel bilgini ekleme.\n\n"
+            f"METİN:\n{metin}\n\nSORU: {soru}\n\nCEVAP:", token=320).strip()
+        ham = re.sub(r"^\s*CEVAP\s*:\s*", "", ham, flags=re.I)
+        yok = len(ham) < 60 and re.search(r"k[iı]tapta\s+yok", kucuk(ham))
+        if ham and not yok:
+            cikarim = re.match(r"^\s*tahminen\s*:?\s*", kucuk(ham)) is not None
+            if cikarim:
+                ham = re.sub(r"^\s*tahminen\s*:?\s*", "", ham, flags=re.I)
+                ham = ham[:1].upper() + ham[1:]
+            sonuc.update({"cevap": son_cumleye_kirp(ham), "kaynak": "cikarim" if cikarim else "kitap"})
+            return sonuc
+
+    sonuc.update({"dayanak": "", "kanitlar": []})
+    if KITAP_DISI_TAHMIN:
+        tahmin = son_cumleye_kirp(model_cagir(
+            "Sen Türkçe konuşan bilgili bir asistansın. Soruyu açık ve doğru Türkçe ile, en fazla 3 cümleyle cevapla. "
+            "Emin değilsen sadece şunu yaz: Bu konuda emin değilim.\n\n"
+            f"SORU: {soru}\n\nCEVAP:", token=260))
+        tahmin = re.sub(r"^\s*CEVAP\s*:\s*", "", tahmin, flags=re.I)
+        if tahmin and not re.search(r"emin\s+de[ğg]ilim", kucuk(tahmin)):
+            sonuc.update({"cevap": tahmin, "kaynak": "tahmin"})
+            return sonuc
+    sonuc.update({"cevap": "Kitapta bu soruyla ilgili bilgi bulamadım.", "kaynak": "yok"})
+    return sonuc
+
+
 # ------------------------------ komutlar ------------------------------
 def sor_modu():
     idx = indeks_yukle()
     print(f"BookAi hazır. Model: {CLAUDE_MODEL if MODEL_TURU == 'claude' else OLLAMA_MODEL}")
     while True:
-        print("\nSoruyu ve şıkları yapıştır. Bitince boş satır bırak (çıkmak için sadece boş satır):")
+        print("\nSoruyu yapıştır (şıklı ya da şıksız). Bitince boş satır bırak (çıkmak için sadece boş satır):")
         satirlar = []
         while True:
             s = input()
@@ -466,8 +597,23 @@ def sor_modu():
         if not satirlar:
             break
         govde, siklar = soru_ayristir(satirlar)
-        if len(siklar) < 2:
-            print("Şıkları bulamadım. Şıklar 'A) ...' biçiminde olmalı.")
+        if len(siklar) < 2:                      # şık yok: açık uçlu soru gibi cevapla
+            if not govde.strip():
+                continue
+            t0 = time.time()
+            try:
+                sonuc = acik_soru_coz(idx, govde)
+            except Exception as e:
+                print(f"Hata: {type(e).__name__}: {e}")
+                print("Kurulumu kontrol etmek için:  python bookai.py durum")
+                continue
+            etiket = {"kitap": "Kitaptan", "cikarim": "Kitaba göre tahmin (kitapta açıkça yazmıyor)", "tahmin": "Kitap dışı tahmin (doğrulanmamış)", "yok": "Kitapta bulunamadı"}[sonuc["kaynak"]]
+            print("\n" + "=" * 55)
+            print(f"CEVAP: {sonuc['cevap']}")
+            print(f"Kaynak: {etiket}")
+            if sonuc["dayanak"]:
+                print(f"Dayanak: {sonuc['dayanak']}")
+            print(f"Süre: {time.time() - t0:.1f} sn")
             continue
         t0 = time.time()
         try:
